@@ -1,0 +1,6 @@
+{
+  "name": "The Crumb Trail Mystery Thriller Story Generator",
+  "description": "Multi-episode urban mystery thriller podcast generator utilizing Gemini, OpenRouter, and Ollama with structured arcs, character track validation, and script exports.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
