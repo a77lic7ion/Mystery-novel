@@ -1,7 +1,6 @@
 import express from "express";
 import path from "path";
 import { fileURLToPath } from "url";
-import { createServer as createViteServer } from "vite";
 import { GoogleGenAI } from "@google/genai";
 import dotenv from "dotenv";
 
@@ -23,16 +22,15 @@ app.use((req, res, next) => {
   next();
 });
 
-const PORT = 3000;
+const PORT = process.env.PORT || 3000;
 
 // List of high-quality predefined models
 const PREDEFINED_MODELS = {
   gemini: [
-    { id: "gemini-3.5-flash", name: "Gemini 3.5 Flash (Default/Fast)" },
-    { id: "gemini-3.1-pro-preview", name: "Gemini 3.1 Pro (Complex Reasoning - Paid Key Req.)" }
+    { id: "gemini-1.5-flash", name: "Gemini 1.5 Flash (Fast)" },
+    { id: "gemini-1.5-pro", name: "Gemini 1.5 Pro (Complex Reasoning)" }
   ],
   openrouter: [
-    { id: "google/gemini-2.5-flash", name: "Gemini 2.5 Flash (via OpenRouter)" },
     { id: "meta-llama/llama-3-8b-instruct", name: "Llama 3 8B Instruct" },
     { id: "meta-llama/llama-3-70b-instruct", name: "Llama 3 70B Instruct" },
     { id: "gryphe/mythomax-l2-13b", name: "MythoMax 13B (Excellent for Creative Prose)" },
@@ -67,7 +65,7 @@ app.post("/api/test-key", async (req, res) => {
       });
 
       const response = await ai.models.generateContent({
-        model: "gemini-3.5-flash",
+        model: "gemini-1.5-flash",
         contents: "Respond only with the word 'OK'.",
       });
 
@@ -100,47 +98,46 @@ app.post("/api/test-key", async (req, res) => {
       });
 
       const data = await response.json();
-      if (response.ok && data?.choices?.[0]?.message?.content) {
+      if (response.ok) {
         return res.json({ success: true, message: `Connected to OpenRouter! Response: ${data.choices[0].message.content.trim()}` });
       } else {
-        const errMsg = data?.error?.message || response.statusText;
-        return res.status(response.status).json({ success: false, error: errMsg });
+        return res.status(400).json({ success: false, error: data.error?.message || "OpenRouter connection failed." });
       }
-    } 
-    
+    }
+
     else if (provider === "ollama") {
       const url = (ollamaUrl || "http://localhost:11434").replace(/\/$/, "");
-      const response = await fetch(`${url}/api/tags`, {
-        method: "GET",
+      const response = await fetch(`${url}/api/generate`, {
+        method: "POST",
         headers: { "Content-Type": "application/json" },
-        signal: AbortSignal.timeout(5000) // 5 seconds timeout
+        body: JSON.stringify({
+          model: "llama3",
+          prompt: "Respond with the word OK.",
+          stream: false
+        }),
+        signal: AbortSignal.timeout(5000)
       });
 
       if (response.ok) {
         const data = await response.json();
-        const models = data.models || [];
-        return res.json({ 
-          success: true, 
-          message: `Connected to local Ollama! Found ${models.length} active models.`,
-          models: models.map((m: any) => ({ id: m.name, name: `${m.name} (Local)` }))
-        });
+        return res.json({ success: true, message: `Connected to Ollama! Response: ${data.response.trim()}` });
       } else {
-        return res.status(response.status).json({ success: false, error: "Ollama returned an error code: " + response.status });
+        return res.status(400).json({ success: false, error: "Ollama connection failed." });
       }
     }
-
-    res.status(400).json({ success: false, error: "Unknown provider requested." });
   } catch (error: any) {
-    console.error("Test key error: ", error);
-    res.status(500).json({ success: false, error: error.message || "Connection failed." });
+    res.status(500).json({ success: false, error: error.message || "Connection test failed." });
   }
 });
 
-// Prefetch and list available models for client dropdown
+// GET endpoint to prefetch available model lists
 app.get("/api/models", async (req, res) => {
   const ollamaUrl = req.query.ollamaUrl as string || "http://localhost:11434";
+  const openRouterKey = req.query.openRouterKey as string;
   let activeOllamaModels = [...PREDEFINED_MODELS.ollama];
+  let activeOpenRouterModels = [...PREDEFINED_MODELS.openrouter];
 
+  // Try fetching Ollama models
   try {
     const formattedUrl = ollamaUrl.replace(/\/$/, "");
     const response = await fetch(`${formattedUrl}/api/tags`, { signal: AbortSignal.timeout(2000) });
@@ -153,13 +150,41 @@ app.get("/api/models", async (req, res) => {
         }));
       }
     }
-  } catch (e) {
-    // If local fetch fails, fallback to predefined ollama list gracefully
+  } catch (e) {}
+
+  // Try fetching OpenRouter models if key is provided
+  const orKey = openRouterKey || process.env.OPENROUTER_API_KEY;
+  if (orKey) {
+    try {
+      const response = await fetch("https://openrouter.ai/api/v1/models", {
+        headers: {
+          "Authorization": `Bearer ${orKey}`,
+          "HTTP-Referer": req.headers.referer || "http://localhost:3000",
+          "X-Title": "The Crumb Trail"
+        }
+      });
+      if (response.ok) {
+        const data = await response.json();
+        if (data.data && data.data.length > 0) {
+          const fetchedModels = data.data.map((m: any) => ({
+            id: m.id,
+            name: m.name
+          }));
+          const seenIds = new Set(activeOpenRouterModels.map(m => m.id));
+          activeOpenRouterModels = [
+            ...activeOpenRouterModels,
+            ...fetchedModels.filter((m: any) => !seenIds.has(m.id))
+          ];
+        }
+      }
+    } catch (e) {
+      console.error("OpenRouter models fetch failed", e);
+    }
   }
 
   res.json({
     gemini: PREDEFINED_MODELS.gemini,
-    openrouter: PREDEFINED_MODELS.openrouter,
+    openrouter: activeOpenRouterModels,
     ollama: activeOllamaModels
   });
 });
@@ -190,134 +215,88 @@ You MUST return strictly a valid JSON array of strings containing exactly 3 idea
 
     if (provider === "gemini") {
       const key = apiKey || process.env.GEMINI_API_KEY;
-      if (!key) {
-        return res.json({ success: true, ideas: defaultOfflineIdeas, isFallback: true, msg: "Using pre-crafted offline templates (Configure Gemini API Key to generate online)." });
-      }
-      const ai = new GoogleGenAI({
-        apiKey: key,
-        httpOptions: { headers: { "User-Agent": "aistudio-build" } }
-      });
-
-      const response = await ai.models.generateContent({
-        model: model || "gemini-3.5-flash",
-        contents: systemInstructions,
-        config: {
-          temperature: 0.95,
-          responseMimeType: "application/json"
-        }
-      });
-      resultText = response.text || "";
-    } 
-    else if (provider === "openrouter") {
+      if (!key) throw new Error("Missing Gemini Key");
+      const ai = new GoogleGenAI({ apiKey: key });
+      const response = await ai.models.generateContent({ model: model || "gemini-1.5-flash", contents: systemInstructions });
+      resultText = response.text;
+    } else if (provider === "openrouter") {
       const key = apiKey || process.env.OPENROUTER_API_KEY;
-      if (!key) {
-        return res.json({ success: true, ideas: defaultOfflineIdeas, isFallback: true, msg: "Using pre-crafted offline templates (Provide key override to generate fresh)." });
-      }
-
+      if (!key) throw new Error("Missing OpenRouter Key");
       const response = await fetch("https://openrouter.ai/api/v1/chat/completions", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           "Authorization": `Bearer ${key}`,
-          "HTTP-Referer": "http://localhost:3000",
-          "X-Title": "The Crumb Trail Mystery Generator"
+          "HTTP-Referer": req.headers.referer || "http://localhost:3000",
+          "X-Title": "The Crumb Trail"
         },
         body: JSON.stringify({
           model: model || "meta-llama/llama-3-8b-instruct",
-          messages: [
-            { role: "system", content: "You respond with pure JSON only." },
-            { role: "user", content: systemInstructions }
-          ],
-          temperature: 0.95
+          messages: [{ role: "user", content: systemInstructions }],
+          response_format: { type: "json_object" }
         })
       });
-
       const data = await response.json();
-      if (!response.ok) {
-        throw new Error(data?.error?.message || response.statusText);
-      }
-      resultText = data?.choices?.[0]?.message?.content || "";
-    } 
-    else if (provider === "ollama") {
-      const url = (ollamaUrl || "http://localhost:11434").replace(/\/$/, "");
-      const response = await fetch(`${url}/api/generate`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          model: model || "llama3",
-          prompt: systemInstructions,
-          options: { temperature: 0.95 },
-          stream: false
-        })
-      });
-
-      if (!response.ok) {
-        throw new Error(`Ollama returned status ${response.status}`);
-      }
-      const data = await response.json();
-      resultText = data?.response || "";
+      resultText = data.choices[0].message.content;
+    } else if (provider === "ollama") {
+       const url = (ollamaUrl || "http://localhost:11434").replace(/\/$/, "");
+       const response = await fetch(`${url}/api/generate`, {
+         method: "POST",
+         headers: { "Content-Type": "application/json" },
+         body: JSON.stringify({
+           model: model || "llama3",
+           prompt: systemInstructions,
+           format: "json",
+           stream: false
+         })
+       });
+       const data = await response.json();
+       resultText = data.response;
     }
 
-    let cleanJson = resultText.trim();
-    if (cleanJson.startsWith("```json")) {
-      cleanJson = cleanJson.slice(7);
-    }
-    if (cleanJson.startsWith("```")) {
-      cleanJson = cleanJson.slice(3);
-    }
-    if (cleanJson.endsWith("```")) {
-      cleanJson = cleanJson.slice(0, -3);
-    }
-    cleanJson = cleanJson.trim();
-
-    const ideas = JSON.parse(cleanJson);
-    if (Array.isArray(ideas) && ideas.length >= 3) {
-      return res.json({ success: true, ideas: ideas.slice(0, 3) });
-    }
-    res.json({ success: true, ideas: defaultOfflineIdeas, isFallback: true });
-  } catch (error: any) {
-    console.error("Generate Ideas Error:", error);
-    res.json({ success: true, ideas: defaultOfflineIdeas, isFallback: true, msg: `Using offline templates. Live error: ${error.message}` });
+    const ideas = JSON.parse(resultText.substring(resultText.indexOf("["), resultText.lastIndexOf("]") + 1));
+    res.json({ success: true, ideas });
+  } catch (error) {
+    res.json({ success: false, ideas: defaultOfflineIdeas });
   }
 });
 
-// Post action for generating the 10-episode series arc
-app.post("/api/generate-series", async (req, res) => {
+app.post("/api/architect-series", async (req, res) => {
   const { theme, provider, apiKey, model, ollamaUrl, temperature } = req.body;
-  
+
   if (!theme) {
-    return res.status(400).json({ error: "Mystery theme input is required." });
+    return res.status(400).json({ error: "A mystery theme or seed idea is required to architect a series." });
   }
 
-  const prompt = `You are a master mystery architect crafting a Harlem Coben-style thriller podcast series.
+  const prompt = `You are an expert crime thriller showrunner and narrative architect.
+Your goal is to take a core mystery theme and expand it into a detailed, logically sound 10-episode series outline.
 
-Given the theme: "${theme}"
+**CORE MYSTERY THEME:** "${theme}"
 
-Generate a 10-episode mystery arc outline. Each episode must:
-- Introduce or deepen ONE or more hidden connections.
-- Feature tech-enabled investigation (social media triangulation, drones, Snapmap tracking, Discord forensics, CCTV hack, IP correlation).
-- Plant clear crumbs (not answers) that converge by Episode 10.
-- Include realistic late-teen dialogue focus and references.
-- Maintain narrative tension through misdirection, false leads, and unreliable narration.
+**Architecting Requirements:**
+1. Create exactly 10 episodes.
+2. For each episode, provide:
+   - "episodeNumber": (1-10)
+   - "title": A compelling, short title.
+   - "plotSummary": A 2-sentence summary of what happens.
+   - "crumbs": An array of 1-2 specific "clues" or digital footprints found in this episode.
+   - "techElement": A specific piece of forensic or modern tech used (e.g., "Drone Telemetry", "Signal Triangulation", "Encrypted Partition").
+   - "characterFocus": The specific character perspective we follow this episode.
 
-For each of the 10 episodes, provide exactly:
-1. "episodeNumber" (1 to 10)
-2. "title" (intriguing, not explanatory)
-3. "plotSummary" (2-3 sentences revealing surface-level tension/conflict only)
-4. "crumbs" (an array of 3-4 subtle clues. The listener won't fully comprehend them until Episode 9 or 10)
-5. "techElement" (specific tool, device, or digital forensic application utilized)
-6. "characterFocus" (primary POV detective, suspect, or unreliable narrator)
+3. The series must have a "slow-burn" feel, with clues that interconnect.
+4. Ensure the technology feels authentic and contemporary.
 
-You MUST respond strictly with a valid JSON array of exactly 10 objects representing the episodes. No conversational talk, no markdown wrappers like \`\`\`json, just pure raw JSON output.
-The format must match:
+**FORMATTING:**
+Return ONLY a valid JSON array of objects. No conversational text.
+Example:
 [
   {
     "episodeNumber": 1,
-    "title": "Title Here",
-    "plotSummary": "Plot here...",
-    "crumbs": ["crumb 1", "crumb 2", "crumb 3"],
-    "techElement": "Forensic Snapchat data analysis",
-    "characterFocus": "Maya's classmate (unreliable)"
+    "title": "The Ghost in the Stream",
+    "plotSummary": "After a high-profile gamer vanishes, his sister finds a hidden drive. The digital trail begins with a spoofed IP.",
+    "crumbs": ["Hidden USB Drive", "Spoofed IP Log"],
+    "techElement": "Packet Sniffer",
+    "characterFocus": "Maya (Sister)"
   },
   ...
 ]`;
@@ -327,53 +306,33 @@ The format must match:
 
     if (provider === "gemini") {
       const key = apiKey || process.env.GEMINI_API_KEY;
-      if (!key) {
-        return res.status(400).json({ error: "Missing Gemini API Key." });
-      }
-      const ai = new GoogleGenAI({
-        apiKey: key,
-        httpOptions: { headers: { "User-Agent": "aistudio-build" } }
-      });
-
-      const response = await ai.models.generateContent({
-        model: model || "gemini-3.5-flash",
-        contents: prompt,
-        config: {
-          temperature: temperature || 0.85,
-          responseMimeType: "application/json"
-        }
-      });
-      resultText = response.text || "";
+      if (!key) return res.status(400).json({ error: "Missing Gemini API Key." });
+      const ai = new GoogleGenAI({ apiKey: key });
+      const response = await ai.models.generateContent({ model: model || "gemini-1.5-flash", contents: prompt });
+      resultText = response.text;
     } 
     
     else if (provider === "openrouter") {
       const key = apiKey || process.env.OPENROUTER_API_KEY;
-      if (!key) {
-        return res.status(400).json({ error: "Missing OpenRouter API Key." });
-      }
+      if (!key) return res.status(400).json({ error: "Missing OpenRouter API Key." });
 
       const response = await fetch("https://openrouter.ai/api/v1/chat/completions", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           "Authorization": `Bearer ${key}`,
-          "HTTP-Referer": "http://localhost:3000",
-          "X-Title": "The Crumb Trail Mystery Generator"
+          "HTTP-Referer": req.headers.referer || "http://localhost:3000",
+          "X-Title": "The Crumb Trail"
         },
         body: JSON.stringify({
           model: model || "meta-llama/llama-3-8b-instruct",
-          messages: [
-            { role: "system", content: "You respond with pure JSON only." },
-            { role: "user", content: prompt }
-          ],
-          temperature: temperature || 0.85
+          messages: [{ role: "user", content: prompt }],
+          temperature: temperature || 0.7
         })
       });
 
       const data = await response.json();
-      if (!response.ok) {
-        throw new Error(data?.error?.message || response.statusText);
-      }
+      if (!response.ok) throw new Error(data?.error?.message || response.statusText);
       resultText = data?.choices?.[0]?.message?.content || "";
     } 
     
@@ -385,41 +344,27 @@ The format must match:
         body: JSON.stringify({
           model: model || "llama3",
           prompt: prompt,
-          options: { temperature: temperature || 0.85 },
+          format: "json",
+          options: { temperature: temperature || 0.7 },
           stream: false
         })
       });
 
-      if (!response.ok) {
-        throw new Error(`Ollama returned status ${response.status}`);
-      }
+      if (!response.ok) throw new Error(`Ollama returned status ${response.status}`);
       const data = await response.json();
       resultText = data?.response || "";
     }
 
-    // Clean JSON wrappers
-    let cleanJson = resultText.trim();
-    if (cleanJson.startsWith("```json")) {
-      cleanJson = cleanJson.slice(7);
-    }
-    if (cleanJson.startsWith("```")) {
-      cleanJson = cleanJson.slice(3);
-    }
-    if (cleanJson.endsWith("```")) {
-      cleanJson = cleanJson.slice(0, -3);
-    }
-    cleanJson = cleanJson.trim();
-
-    const outlineArray = JSON.parse(cleanJson);
-    res.json({ success: true, outline: outlineArray });
+    const outline = JSON.parse(resultText.substring(resultText.indexOf("["), resultText.lastIndexOf("]") + 1));
+    res.json({ success: true, outline });
   } catch (error: any) {
-    console.error("Series Architecture Error:", error);
-    res.status(500).json({ error: error.message || "Failed to generate series outline." });
+    console.error("Architecting Error:", error);
+    res.status(500).json({ error: error.message || "Failed to architect the mystery series outline." });
   }
 });
 
-// Post action for generating the detailed episode expansion
-app.post("/api/generate-episode", async (req, res) => {
+// Detailed Episode Prose Generation API
+app.post("/api/generate-episode-script", async (req, res) => {
   const { 
     theme, 
     provider, 
@@ -429,17 +374,16 @@ app.post("/api/generate-episode", async (req, res) => {
     temperature,
     episodeNumber,
     episodePlotSummary,
-    crumbs,
     techElement,
+    crumbs,
     characterFocus,
     fullOutline
   } = req.body;
 
-  const prompt = `You are crafting an immersive, slow-burning Episode ${episodeNumber} of a Harlem Coben-style mystery thriller podcast series.
+  const prompt = `You are a world-class narrative writer for high-suspense thriller podcasts.
+We are writing Episode ${episodeNumber} for the series "${theme}".
 
-**Series Context:**
-- Overall Mystery Theme: "${theme}"
-- Series Arc Outline: ${JSON.stringify(fullOutline)}
+**Series Arc Outline:** ${JSON.stringify(fullOutline)}
 
 **Specific Episode Focus:**
 - Current Episode: Episode ${episodeNumber}
@@ -477,38 +421,23 @@ Begin the continuous narrative story blocks immediately:`;
 
     if (provider === "gemini") {
       const key = apiKey || process.env.GEMINI_API_KEY;
-      if (!key) {
-        return res.status(400).json({ error: "Missing Gemini API Key." });
-      }
-      const ai = new GoogleGenAI({
-        apiKey: key,
-        httpOptions: { headers: { "User-Agent": "aistudio-build" } }
-      });
-
-      const response = await ai.models.generateContent({
-        model: model || "gemini-3.5-flash",
-        contents: prompt,
-        config: {
-          temperature: temperature || 0.85
-          // config could specify maxOutputTokens but recommended size in systemInstruction
-        }
-      });
-      resultText = response.text || "";
+      if (!key) return res.status(400).json({ error: "Missing Gemini API Key." });
+      const ai = new GoogleGenAI({ apiKey: key });
+      const response = await ai.models.generateContent({ model: model || "gemini-1.5-flash", contents: prompt });
+      resultText = response.text;
     } 
     
     else if (provider === "openrouter") {
       const key = apiKey || process.env.OPENROUTER_API_KEY;
-      if (!key) {
-        return res.status(400).json({ error: "Missing OpenRouter API Key." });
-      }
+      if (!key) return res.status(400).json({ error: "Missing OpenRouter API Key." });
 
       const response = await fetch("https://openrouter.ai/api/v1/chat/completions", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           "Authorization": `Bearer ${key}`,
-          "HTTP-Referer": "http://localhost:3000",
-          "X-Title": "The Crumb Trail Mystery Generator"
+          "HTTP-Referer": req.headers.referer || "http://localhost:3000",
+          "X-Title": "The Crumb Trail"
         },
         body: JSON.stringify({
           model: model || "meta-llama/llama-3-8b-instruct",
@@ -518,9 +447,7 @@ Begin the continuous narrative story blocks immediately:`;
       });
 
       const data = await response.json();
-      if (!response.ok) {
-        throw new Error(data?.error?.message || response.statusText);
-      }
+      if (!response.ok) throw new Error(data?.error?.message || response.statusText);
       resultText = data?.choices?.[0]?.message?.content || "";
     } 
     
@@ -537,146 +464,78 @@ Begin the continuous narrative story blocks immediately:`;
         })
       });
 
-      if (!response.ok) {
-        throw new Error(`Ollama returned status ${response.status}`);
-      }
-      const data = await response.json();
-      resultText = data?.response || "";
-    }
-
-    // Strip pre-text explanation if any remains (heuristics)
-    let cleanText = resultText.trim();
-    if (cleanText.startsWith("Here is your completed script") || cleanText.startsWith("Here is Episode")) {
-      const firstLineBreak = cleanText.indexOf("\n\n");
-      if (firstLineBreak !== -1) {
-        cleanText = cleanText.slice(firstLineBreak).trim();
-      }
-    }
-
-    res.json({ success: true, script: cleanText });
-  } catch (error: any) {
-    console.error("Episode Expansion Error:", error);
-    res.status(500).json({ error: error.message || "Failed to generate detailed episode script." });
-  }
-});
-
-// Appending / Expander API endpoint. If the user's generated script is below 18,000 characters,
-// this expands it dynamically in content style to reach the target length!
-app.post("/api/expand-script", async (req, res) => {
-  const { 
-    currentScript, 
-    theme, 
-    provider, 
-    apiKey, 
-    model, 
-    ollamaUrl, 
-    temperature,
-    episodeNumber,
-    episodePlotSummary,
-    techElement,
-    crumbs,
-    targetCharactersLength
-  } = req.body;
-
-  if (!currentScript) {
-    return res.status(400).json({ error: "Existing script is required to expand." });
-  }
-
-  const prompt = `You are a professional mystery thriller podcast editor. We have generated an initial script block for Episode ${episodeNumber} of "${theme}", but it is too short and needs deep atmospheric expansion to meet broadcasting length standards.
-
-Your task is to rewrite, expand, and heavily enrich the descriptions, internal dialogue, scenery, and forensic details of this script to add significant literary depth and length. Do NOT summarize or shorten anything. Expand descriptions in detail (e.g., deep-diving on the tactile sensations of tech gadgets, the digital interference patterns on a CCTV screen, characters' shallow breathing, shadows under brick alleyways, or tension in lingering eye contact).
-
-We strictly require the script to feel slow-burned, suspenseful, and detailed. 
-
-Follow these formatting rules strictly:
-- No comments, no speaker tags (no ALICE: Bob:), no sound cue markdown ([phone rings]), just raw narrative paragraphs.
-- Return ONLY the fully expanded story text.
-
-Here is the current script to enrich and expand:
----
-${currentScript}
----
-
-Begin the vastly expanded, deep atmospheric narrative block immediately:`;
-
-  try {
-    let resultText = "";
-
-    if (provider === "gemini") {
-      const key = apiKey || process.env.GEMINI_API_KEY;
-      if (!key) {
-        return res.status(400).json({ error: "Missing Gemini API Key." });
-      }
-      const ai = new GoogleGenAI({
-        apiKey: key,
-        httpOptions: { headers: { "User-Agent": "aistudio-build" } }
-      });
-
-      const response = await ai.models.generateContent({
-        model: model || "gemini-3.5-flash",
-        contents: prompt,
-        config: { temperature: temperature || 0.85 }
-      });
-      resultText = response.text || "";
-    } 
-    
-    else if (provider === "openrouter") {
-      const key = apiKey || process.env.OPENROUTER_API_KEY;
-      if (!key) {
-        return res.status(400).json({ error: "Missing OpenRouter API Key." });
-      }
-
-      const response = await fetch("https://openrouter.ai/api/v1/chat/completions", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Authorization": `Bearer ${key}`,
-          "HTTP-Referer": "http://localhost:3000",
-          "X-Title": "The Crumb Trail Mystery Generator"
-        },
-        body: JSON.stringify({
-          model: model || "meta-llama/llama-3-8b-instruct",
-          messages: [{ role: "user", content: prompt }],
-          temperature: temperature || 0.85
-        })
-      });
-
-      const data = await response.json();
-      if (!response.ok) {
-        throw new Error(data?.error?.message || response.statusText);
-      }
-      resultText = data?.choices?.[0]?.message?.content || "";
-    } 
-    
-    else if (provider === "ollama") {
-      const url = (ollamaUrl || "http://localhost:11434").replace(/\/$/, "");
-      const response = await fetch(`${url}/api/generate`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          model: model || "llama3",
-          prompt: prompt,
-          options: { temperature: temperature || 0.85 },
-          stream: false
-        })
-      });
-
-      if (!response.ok) {
-        throw new Error(`Ollama returned status ${response.status}`);
-      }
+      if (!response.ok) throw new Error(`Ollama returned status ${response.status}`);
       const data = await response.json();
       resultText = data?.response || "";
     }
 
     res.json({ success: true, script: resultText.trim() });
   } catch (error: any) {
-    console.error("Expansion Error:", error);
+    res.status(500).json({ error: error.message || "Failed to generate episode script." });
+  }
+});
+
+app.post("/api/expand-script", async (req, res) => {
+  const { currentScript, theme, provider, apiKey, model, ollamaUrl, temperature, episodeNumber } = req.body;
+
+  const prompt = `You are a professional mystery thriller podcast editor. We have generated an initial script block for Episode ${episodeNumber} of "${theme}", but it is too short.
+Expand and enrich the descriptions, internal dialogue, and atmosphere of this script.
+Return ONLY the fully expanded story text.
+
+---
+${currentScript}
+---
+
+Begin expanded narrative:`;
+
+  try {
+    let resultText = "";
+    if (provider === "gemini") {
+      const key = apiKey || process.env.GEMINI_API_KEY;
+      if (!key) return res.status(400).json({ error: "Missing Gemini Key" });
+      const ai = new GoogleGenAI({ apiKey: key });
+      const response = await ai.models.generateContent({ model: model || "gemini-1.5-flash", contents: prompt });
+      resultText = response.text;
+    } else if (provider === "openrouter") {
+      const key = apiKey || process.env.OPENROUTER_API_KEY;
+      if (!key) return res.status(400).json({ error: "Missing OpenRouter Key" });
+      const response = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": `Bearer ${key}`,
+          "HTTP-Referer": req.headers.referer || "http://localhost:3000",
+          "X-Title": "The Crumb Trail"
+        },
+        body: JSON.stringify({
+          model: model || "meta-llama/llama-3-8b-instruct",
+          messages: [{ role: "user", content: prompt }]
+        })
+      });
+      const data = await response.json();
+      resultText = data.choices[0].message.content;
+    } else if (provider === "ollama") {
+       const url = (ollamaUrl || "http://localhost:11434").replace(/\/$/, "");
+       const response = await fetch(`${url}/api/generate`, {
+         method: "POST",
+         headers: { "Content-Type": "application/json" },
+         body: JSON.stringify({
+           model: model || "llama3",
+           prompt: prompt,
+           stream: false
+         })
+       });
+       const data = await response.json();
+       resultText = data.response;
+    }
+    res.json({ success: true, script: resultText.trim() });
+  } catch (error: any) {
     res.status(500).json({ error: error.message || "Failed to expand script." });
   }
 });
 
-// Serve frontend build static files in production or Vite middleware in development
-if (process.env.NODE_ENV !== "production") {
+if (process.env.NODE_ENV !== "production" && !process.env.VERCEL) {
+  const { createServer: createViteServer } = await import("vite");
   const vite = await createViteServer({
     server: { middlewareMode: true },
     appType: "spa"
@@ -690,6 +549,10 @@ if (process.env.NODE_ENV !== "production") {
   });
 }
 
-app.listen(PORT, "0.0.0.0", () => {
-  console.log(`Server running on port ${PORT}`);
-});
+export default app;
+
+if (!process.env.VERCEL) {
+  app.listen(PORT, () => {
+    console.log(`Server running on port ${PORT}`);
+  });
+}

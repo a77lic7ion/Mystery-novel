@@ -114,7 +114,7 @@ export default function App() {
   const fetchModels = async (ollamaEndpoint = config.ollamaUrl) => {
     addLog(`[SYSTEM] Fetching available models for ${config.provider}...`);
     try {
-      const res = await fetch(`/api/models?ollamaUrl=${encodeURIComponent(ollamaEndpoint)}`);
+      const res = await fetch(`/api/models?ollamaUrl=${encodeURIComponent(ollamaEndpoint)}&openRouterKey=${encodeURIComponent(config.apiKey)}`);
       if (res.ok) {
         const data = await res.json();
         setModels(data);
@@ -176,6 +176,14 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem("crumbtrail_config", JSON.stringify(config));
   }, [config]);
+
+  // Re-fetch models when provider or API key changes (debounced)
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      fetchModels();
+    }, 1000);
+    return () => clearTimeout(timer);
+  }, [config.provider, config.apiKey]);
 
   const addLog = (message: string) => {
     const timestamp = new Date().toLocaleTimeString();
@@ -765,9 +773,18 @@ export default function App() {
               <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                 {/* Available Model selector */}
                 <div>
-                  <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-1.5">
-                    LLM Expansion Model
-                  </label>
+                  <div className="flex justify-between items-center mb-1.5">
+                    <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">
+                      LLM Expansion Model
+                    </label>
+                    <button
+                      onClick={() => fetchModels()}
+                      title="Refresh Model List"
+                      className="text-indigo-400 hover:text-indigo-300 transition-colors"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                   <select
                     value={config.model}
                     onChange={(e) => setConfig(prev => ({ ...prev, model: e.target.value }))}
